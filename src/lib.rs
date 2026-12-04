@@ -126,18 +126,17 @@ impl UnixSocketTransport {
 
     /// Take one connection from an already-bound socket. Its body is the
     /// connection, read to its end as the runtime asks; acceptance is
-    /// at-most-once ([`AT_MOST_ONCE`]).
+    /// at-most-once ([`AT_MOST_ONCE`]). A sender that wrote and closed
+    /// before the accept is the usual case, and its Stream is read whole
+    /// (`transport::socket::settle`).
     ///
     /// # Errors
     /// Where the connection could not be accepted.
     #[cfg(unix)]
     pub fn accept_one(&self, socket: &SocketFile) -> Result<Arrived> {
-        use transport::error::classify;
         let (stream, _) =
             transport::socket::accept_within(socket.listener(), self.timeout, "nothing connected")?;
-        stream
-            .set_read_timeout(self.timeout)
-            .map_err(|e| classify("setting the read timeout", &e))?;
+        transport::socket::settle(&stream, self.timeout)?;
         let credentials = peer_credentials(&stream);
         Ok(Arrived::new(
             self.origin(),
@@ -398,7 +397,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn every_receive_takes_from_the_listener_the_first_bound() {
-        let scratch = scratch("kept");
+        let scratch = scratch();
         let receiver =
             UnixSocketTransport::new(scratch.join("in.sock")).timing_out_after(LOOPBACK_TIMEOUT);
         receiver
@@ -411,9 +410,12 @@ mod tests {
         });
     }
 
-    /// A folder of a test's own, for its socket and the socket's lock.
-    fn scratch(name: &str) -> file::temporary::Folder {
-        file::temporary::Folder::new(&format!("unix-{name}"))
+    /// A folder of a test's own, for its socket and the socket's lock. Its
+    /// label is short: a socket's path has 104 bytes on macOS, whose
+    /// temporary directory takes 49 of them, and the folder's own name 38
+    /// more, so a test's name in the label left no socket bindable there.
+    fn scratch() -> file::temporary::Folder {
+        file::temporary::Folder::new("unix")
     }
 
     #[cfg(unix)]
@@ -486,7 +488,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_connection_is_one_stream_read_to_its_end() {
-        let scratch = scratch("stream");
+        let scratch = scratch();
         let path = scratch.join("in.sock");
         let far_end = UnixSocketTransport::new(&path).timing_out_after(Duration::from_secs(2));
         let listener = far_end.bind().expect("binding");
@@ -504,8 +506,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_stream_whose_sender_closed_before_the_accept_arrives_whole() {
+        // macOS refused the read timeout on the connection accepted after
+        // its sender had closed, and every such Stream was lost there.
+        let scratch = scratch();
+        let path = scratch.join("in.sock");
+        let far_end = UnixSocketTransport::new(&path).timing_out_after(Duration::from_secs(2));
+        let listener = far_end.bind().expect("binding");
+        UnixSocketTransport::new("/nowhere")
+            .send(&path.display().to_string(), b"sent and closed")
+            .expect("sending");
+
+        let arrived = far_end.accept_one(&listener).expect("accepting");
+
+        let arrived = arrived.taken().expect("read to its end");
+        assert_eq!(arrived.bytes, b"sent and closed");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_location_over_an_ordinary_file_is_refused_at_open_and_the_file_kept() {
-        let scratch = scratch("ordinary");
+        let scratch = scratch();
         let path = scratch.join("in.sock");
         std::fs::write(&path, b"kept").expect("an ordinary file");
         let location =
@@ -520,7 +541,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_socket_nobody_listens_on_is_refused() {
-        let scratch = scratch("nobody");
+        let scratch = scratch();
         let path = scratch.join("in.sock");
         let error = UnixSocketTransport::new(&path)
             .send(&path.display().to_string(), b"x")
@@ -534,7 +555,7 @@ mod tests {
     fn an_accept_nobody_answers_gives_up_within_its_timeout() {
         // The defect this asserts hung the System Tests' gate: a far end whose
         // near end never came waited for good (2026-09-21).
-        let scratch = scratch("unanswered");
+        let scratch = scratch();
         let path = scratch.join("in.sock");
         let transport =
             UnixSocketTransport::new(&path).timing_out_after(Duration::from_millis(200));
@@ -558,7 +579,7 @@ mod tests {
     #[cfg(not(unix))]
     #[test]
     fn a_system_without_the_object_refuses_rather_than_pretends() {
-        let scratch = scratch("refused");
+        let scratch = scratch();
         let path = scratch.join("in.sock");
         let socket = UnixSocketTransport::new(&path);
         let receive = socket.receive().expect_err("no sockets here");
