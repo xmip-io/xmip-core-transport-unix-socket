@@ -3,7 +3,7 @@ name = "xmip-core-transport-unix-socket"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-unix-socket"
+repository = "https://github.com/xmip-io/xmip-core-transport-unix-socket"
 description = "Unix domain socket transport: one connection to a socket on the file system is one Stream, on the operating systems that have one. A xmip-core-transport technology."
 publish.workspace = true
 
